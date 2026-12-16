@@ -1541,6 +1541,18 @@ static bool processDataPoint() {
 }
 
 #ifdef DT_V2
+// SLOW, DEEP on the duplexer screen: four times the samples at each point (about 6 dB less noise
+// under a notch, a sweep about four times as long). Put back when DipStick turns it off.
+extern "C" void dt_host_deep(bool on) {
+#if BOARD_REVISION < 4
+	static uint16_t keep = 1;
+	if (on) { keep = vnaMeasurement.nPeriodsMultiplier; vnaMeasurement.nPeriodsMultiplier = keep * 4; }
+	else vnaMeasurement.nPeriodsMultiplier = keep;
+	vnaMeasurement.resetSweep();
+#else
+	(void)on;
+#endif
+}
 static void dt_run_one_event() {
 	if(eventQueue.readable()) {
 		auto callback = eventQueue.read();

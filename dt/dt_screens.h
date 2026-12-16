@@ -28,6 +28,7 @@ enum {
   DT_SCR_CABLE,        // cable length, loss and far end
   DT_SCR_HELP,         // help text for a screen (note), paragraphs split by '\n'
   DT_SCR_COAXT,        // Coax Test: length, open, short, Z0 and VF
+  DT_SCR_S21,          // Filter Chart / duplexer test: S21 in dB (DT_HAS_S21 builds)
 };
 
 enum { DT_CHART_SWR = 0, DT_CHART_SMITH, DT_CHART_RX, DT_CHART_COUNT };
@@ -132,10 +133,12 @@ typedef struct {
   const char *owner;           // main menu: call sign line above the keys, or NULL (not on the H4: its RAM is nearly full)
 #endif
   // calibration
-  uint8_t cal_step;            // 0 open, 1 short, 2 load
+  uint8_t cal_step;            // 0 open, 1 short, 2 load, 3 thru (optional, DT_HAS_S21 builds: PORT 1 to PORT 2)
+  uint8_t cal_thru;            // the calibration includes a THRU (PORT 2 is calibrated too)
   uint8_t cal_done_mask;       // bit per finished step
   uint8_t cal_save_bad;        // the calibration did not read back from flash
-  uint8_t cal_warn;            // 0 none, else what the part reads like: 1 open, 2 short, 3 load; 4 the OPEN step was a load
+  uint8_t cal_warn;            // 0 none, else what the part reads like: 1 open, 2 short, 3 load; 4 the OPEN step was a load;
+                               // 5 OPEN and SHORT read alike (REDO OPEN only); 6 the THRU step found no signal on PORT 2
   uint8_t cal_busy;            // measuring now
   const char *cal_name;        // e.g. "HF ALL"
   uint32_t cal_lo, cal_hi;
@@ -145,6 +148,14 @@ typedef struct {
   uint8_t cal_band_n;
   // about
   const char *version;
+  // S21 chart (DT_HAS_S21): the trace is ca[] in dB (each drawn point the lowest of the sweep points it
+  // stands for, so a notch narrower than a drawn point still shows), mk the white marker, mk2 a second one
+  const char *s21_head, *s21_head_r;   // small line at the top: what is joined, the sweep speed
+  const char *s21_big_l, *s21_big_r;   // the main reading: its label (or frequency) and its value
+  const char *s21_l[2], *s21_r[2];     // two rows under it
+  const char *s21_warn;                // nothing honest to draw (no calibration, no THRU): why, instead of a trace
+  uint8_t s21_big_warn, s21_r0_good;   // colours: the main reading is a REJECT (orange); row 0 is good (green)
+  int16_t mk2;                         // second marker (REJECT) sample, -1 none; mk 0xFF: no white marker
 } dt_model_t;
 
 // Build the display list for the model's screen (call dt_gfx_render after)

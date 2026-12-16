@@ -44,7 +44,24 @@ void lcd_set_flip(bool flip);
 #define DT_THEME_IDX     ((DT_CFG_THEME & 0x0F) % DT_THEME_COUNT)
 #define DT_COAX_IDX      ((DT_CFG_THEME >> 4) % DT_COAX_COUNT)
 
-enum { V_MENU, V_CHECK, V_MULTI, V_GROUPS, V_BANDS, V_CAL_SETUP, V_CAL_STEP, V_CAL_DONE, V_SETTINGS, V_ABOUT, V_SAVED, V_TUNE, V_KEYPAD, V_CHART, V_CABLE, V_HELP, V_CABLE_TBL, V_COAXT, V_ADV };
+// Keypad opened from Antenna Check's TARGET (kp_target 1; S21 builds also use 2 to 4)
+#ifdef DT_HAS_S21
+#define DT_KP_IS_TARGET (U.kp_target == 1)
+#else
+#define DT_KP_IS_TARGET (U.kp_target)
+#endif
+// The THRU step, the optional fourth calibration step: only in builds that measure PORT 2.
+// DT_CAL_HAS_THRU: does a calibration's status include a THRU (a host can say how it marks one)
+#ifdef DT_HAS_S21
+#ifndef DT_CAL_HAS_THRU
+#define DT_CAL_HAS_THRU(st) (((st) & CALSTAT_ET) != 0)   // NanoVNA-D: the THRU becomes the ET term
+#endif
+#define DT_IS_THRU (U.cal_step == 3)
+#else
+#define DT_IS_THRU 0
+#endif
+
+enum { V_MENU, V_CHECK, V_MULTI, V_GROUPS, V_BANDS, V_CAL_SETUP, V_CAL_STEP, V_CAL_DONE, V_SETTINGS, V_ABOUT, V_SAVED, V_TUNE, V_KEYPAD, V_CHART, V_CABLE, V_HELP, V_CABLE_TBL, V_COAXT, V_ADV, V_FLT_PICK, V_S21 };
 
 // Main menu entries
 // Cable Check coax types: velocity factor (typical; foam and solid versions differ)
@@ -76,7 +93,11 @@ static const struct { const char *name; freq_t f; } dt_loss_tbl[] = {
 // The main menu holds what a first-time user needs. Charts and tests that go deeper sit one
 // level down, under Advanced, so new ones never crowd the first screen.
 enum { M_CHECK, M_MULTI, M_TUNE, M_SWR, M_CABLE, M_SAVED, M_CAL, M_ADV, M_SETTINGS, M_COUNT };
-enum { A_SMITH, A_RX, A_COAXT, A_COUNT };   // the SWR Chart is on the main menu: an SWR curve is a beginner's view too
+enum { A_SMITH, A_RX, A_COAXT,
+#ifdef DT_HAS_S21
+       A_FILTER,                                   // Filter Chart and the duplexer test (units that measure PORT 2)
+#endif
+       A_COUNT };   // the SWR Chart is on the main menu: an SWR curve is a beginner's view too
 #define DT_VERSION "DT-1.17"      // shown on the About screen (H4 and V2 builds)
 #define DT_FV2_VERSION "V0.17"    // the NanoVNA-F V2 port's own version (the same number is in NANOVNA_F_V2/Makefile)
 #if defined(DT_FV2)
@@ -210,7 +231,15 @@ static struct {
   float tune_swr, tune_r, tune_x, tune_best;
   // frequency keypad (Tune Mode, and Antenna Check's TARGET)
   char kp[DT_KP_LEN + 1];
-  uint8_t kp_target;                   // the keypad was opened from Antenna Check, to type the TARGET (issue #68)
+  uint8_t kp_target;                   // the keypad was opened from Antenna Check, to type the TARGET (issue #68);
+                                       // 2 the Filter Chart CENTER, 3 and 4 the duplexer test's LOW and HIGH
+#ifdef DT_HAS_S21
+  // Filter Chart (s21_dup 0) and duplexer test (1): S21 PORT 1 to PORT 2
+  freq_t s21_c, dup_lo, dup_hi;        // free chart centre (0 = not chosen yet); the duplexer's two frequencies
+  uint16_t s21_bw;                     // the bandwidth to put back when SLOW, DEEP ends
+  uint8_t s21_dup, s21_span, s21_cal;  // s21_cal: 0 calibrated with a THRU, 1 no calibration, 2 no THRU
+  uint8_t dup_side, dup_zoom, s21_deep; // side 0 LOW, 1 HIGH; zoom 0 wide, 1 REJECT, 2 PASS; deep: SLOW, DEEP
+#endif
   const char *kp_err;
 } U;
 static char dt_cal_warn[64];                       // what dt_cal_start() found ("Replaces what " + band + " and others use. START again.")
@@ -440,6 +469,9 @@ static const char *const dt_adv_notes[] = {
   "Impedance on the Smith chart, with the 2:1 circle and a marker.",
   "Resistance and reactance across the band, with a marker.",
   "A cable's impedance (Z0) from open and shorted readings, and its VF if you know the length.",
+#ifdef DT_HAS_S21
+  "Loss through a filter or duplexer, PORT 1 to PORT 2. Needs a calibration with a THRU.",
+#endif
 };
 _Static_assert(sizeof dt_adv_notes / sizeof dt_adv_notes[0] == A_COUNT, "one note per Advanced entry");
 
@@ -490,6 +522,10 @@ static const char *dt_help_text(uint8_t view) {
   return NULL;
 }
 
+#ifdef DT_HAS_S21
+static float dt_s21_db(int i);
+static int dt_s21_index(freq_t f);
+#endif
 static void dt_build_model(void) {
   memset(&M, 0, sizeof M);
   M.theme = DT_THEME_IDX;
@@ -536,12 +572,19 @@ static void dt_build_model(void) {
     break;
   }
   case V_ADV: {
-    static const char *const labels[A_COUNT] = {"Smith Chart", "R + jX Chart", "Coax Test"};
+    static const char *const labels[A_COUNT] = {"Smith Chart", "R + jX Chart", "Coax Test",
+#ifdef DT_HAS_S21
+                                                "Filter Chart",
+#endif
+    };
     M.screen = DT_SCR_MENU; M.title = "ADVANCED"; M.numbered = 1;
     M.cal = dt_cal_state();
     for (int i = 0; i < A_COUNT; i++) M.items[i].label = labels[i];
     M.items[A_SMITH].value = M.items[A_RX].value = dt_band >= 0 ? dt_bands[dt_band].name : NULL;
     M.items[A_COAXT].value = "Z0, VF";
+#ifdef DT_HAS_S21
+    M.items[A_FILTER].value = "S21";
+#endif
     M.n_items = A_COUNT;
     M.note = dt_adv_notes[U.sel < A_COUNT ? U.sel : 0];
     dt_set_keys("MENU", "UP", "DOWN", "OPEN");
@@ -657,6 +700,7 @@ static void dt_build_model(void) {
     M.cal_step = U.cal_step; M.cal_done_mask = U.cal_done; M.cal_warn = U.cal_warn; M.cal_busy = U.cal_busy;
     M.key_wide_last = 1;
     if (U.cal_busy)      dt_set_keys("BACK", "MEASURING", NULL, NULL);
+    else if (DT_IS_THRU && U.cal_warn) dt_set_keys("BACK", "MEASURE AGAIN", NULL, NULL);   // no IGNORE: a THRU with no signal is no use
     else if (U.cal_warn == 5) dt_set_keys("BACK", "REDO OPEN", NULL, NULL);
     else if (U.cal_warn == 4) dt_set_keys("BACK", "IGNORE", "REDO OPEN", NULL);
     else if (U.cal_warn) dt_set_keys("BACK", "IGNORE", "MEASURE AGAIN", NULL);
@@ -681,7 +725,13 @@ static void dt_build_model(void) {
       M.cal_bands = span;
     } else M.cal_bands = "-";
     M.key_wide_last = 1;
-    dt_set_keys("MENU", "REDO", "ANTENNA CHECK", NULL);
+#ifdef DT_HAS_S21
+    M.cal_thru = DT_CAL_HAS_THRU(cal_status);
+    if (U.cal_save_bad) dt_set_keys("MENU", "REDO", "ANTENNA CHECK", NULL);   // no THRU on a calibration flash did not keep
+    else dt_set_keys("MENU", "REDO", "THRU", "ANTENNA CHECK");   // THRU: optional PORT 2 step (filters, duplexers)
+#else
+    dt_set_keys("MENU", "REDO", "ANTENNA CHECK", NULL);     // no PORT 2 in this build (DT_HAS_S21: the unit measures S21 and has room)
+#endif
     break;
   }
   case V_SETTINGS: {
@@ -876,13 +926,101 @@ static void dt_build_model(void) {
     dt_set_keys("BACK", NULL, NULL, NULL);
     break;
   }
-  case V_KEYPAD:
+  case V_KEYPAD: {
+#ifdef DT_HAS_S21
+    static const char *const kp_title[5] = {"ENTER FREQUENCY", "ENTER TARGET", "ENTER CENTER", "ENTER LOW", "ENTER HIGH"};
+    M.screen = DT_SCR_KEYPAD; M.title = kp_title[U.kp_target < 5 ? U.kp_target : 0];
+#else
     M.screen = DT_SCR_KEYPAD; M.title = U.kp_target ? "ENTER TARGET" : "ENTER FREQUENCY";
+#endif
     M.kp_text = U.kp;
     M.kp_err = U.kp_err;
-    if (U.kp_target) dt_set_keys("BACK", "RESET", "kHz", "MHz");      // RESET: the target back to the MODE's frequency
+    if (DT_KP_IS_TARGET) dt_set_keys("BACK", "RESET", "kHz", "MHz");      // RESET: the target back to the MODE's frequency
     else             dt_set_keys("BACK", "kHz", "MHz", NULL);
     break;
+  }
+#ifdef DT_HAS_S21
+  case V_FLT_PICK:
+    M.screen = DT_SCR_MENU; M.title = "FILTER CHART"; M.numbered = 1;
+    M.cal = dt_cal_state();
+    M.items[0].label = "Duplexer test"; M.items[0].value = "LOW / HIGH";
+    M.items[1].label = "Free chart";    M.items[1].value = "CENTER / SPAN";
+    M.n_items = 2;
+    M.note = U.sel ? "S21 over a CENTER and a span you choose: for any filter. Needs a calibration with a THRU."
+                   : "Each side of a duplexer in turn: loss at its own frequency, rejection at the other side's.";
+    dt_set_keys("BACK", "UP", "DOWN", "OPEN");
+    break;
+  case V_S21: {
+    static char bl[24], br[16], l0[24], r0[24], r1[24], nt[40];
+    char *p;
+    M.screen = DT_SCR_S21; M.title = U.s21_dup ? "DUPLEXER" : "FILTER CHART";
+    M.cal = dt_cal_state();
+    M.chart = DT_CHART_SWR;                        // taps: by x, as the SWR chart
+    M.f0 = frequency0; M.f1 = frequency1;
+    M.mk2 = -1; M.mk = 0xFF;
+    static const char *const no_cal[3] = {NULL, "No calibration covers this range. Calibrate it first.",
+                                          "This calibration has no THRU. Calibrate, then press THRU."};
+    M.s21_warn = no_cal[U.s21_cal < 3 ? U.s21_cal : 1];
+    int sp = sweep_points, n = sp < DT_CHART_MAX ? sp : DT_CHART_MAX;
+    bool ok = U.have && sp >= 2 && !U.s21_cal;
+    int deep = 0, top = 0;                         // sweep points of the deepest reading and the least loss
+    if (ok) {
+      float vd = dt_s21_db(0), vt = vd;
+      for (int i = 1; i < sp; i++) { float v = dt_s21_db(i); if (v < vd) { vd = v; deep = i; } if (v > vt) { vt = v; top = i; } }
+      for (int c = 0; c < n; c++) {                // each drawn point: the lowest of the sweep points it stands for
+        int k0 = c * (sp - 1) / (n - 1), k1 = c + 1 < n ? (c + 1) * (sp - 1) / (n - 1) : sp;
+        float v = dt_s21_db(k0);
+        for (int k = k0 + 1; k < k1; k++) { float w = dt_s21_db(k); if (w < v) v = w; }
+        M.ca[c] = v;
+      }
+      M.chart_n = n;
+    }
+    #define DT_S21_SAMPLE(k) ((k) * (n - 1) / (sp - 1))
+    #define DT_DB(dst, v) do { char *q_ = dt_fmt_fixed(dst, v, 1); dt_cat(q_, " dB"); } while (0)
+    #define DT_DB_AT(dst, k) do { char *q_ = dt_fmt_fixed(dst, dt_s21_db(k), 1); q_ = dt_cat(q_, " dB at "); dt_fmt_fixed(q_, getFrequency(k) / 1e6f, 3); } while (0)
+    if (U.s21_dup) {
+      bool hs = U.dup_side;
+      freq_t fp = hs ? U.dup_hi : U.dup_lo, fn = hs ? U.dup_lo : U.dup_hi;
+      M.s21_head = hs ? "HIGH SIDE " MDOT " PORT 1: HIGH  PORT 2: ANT  LOAD: LOW" : "LOW SIDE " MDOT " PORT 1: LOW  PORT 2: ANT  LOAD: HIGH";
+      bool rej = U.dup_zoom == 1;                  // zoomed on REJECT: that is the main reading
+      char *big = rej ? r0 : br, *row = rej ? br : r0;
+      p = dt_cat(bl, rej ? "REJECT " : "PASS "); dt_fmt_fixed(p, (rej ? fn : fp) / 1e6f, 3); M.s21_big_l = bl;
+      p = dt_cat(l0, rej ? "PASS " : "REJECT "); dt_fmt_fixed(p, (rej ? fp : fn) / 1e6f, 3); M.s21_l[0] = l0;
+      M.s21_l[1] = "DEEPEST";
+      M.s21_big_warn = rej; M.s21_r0_good = rej;
+      if (ok) {
+        bool pin = fp >= frequency0 && fp <= frequency1, nin = fn >= frequency0 && fn <= frequency1;
+        if (pin) { DT_DB(br, dt_s21_db(dt_s21_index(fp))); M.mk = DT_S21_SAMPLE(dt_s21_index(fp)); } else strcpy(br, "off chart");
+        if (nin) { DT_DB(r0, dt_s21_db(dt_s21_index(fn))); M.mk2 = DT_S21_SAMPLE(dt_s21_index(fn)); } else strcpy(r0, "off chart");
+        DT_DB_AT(r1, deep);
+        M.s21_big_r = big; M.s21_r[0] = row; M.s21_r[1] = r1;
+      }
+      M.note = U.s21_deep ? "SLOW, DEEP " MDOT " jog: FAST" : "FAST " MDOT " jog: SLOW, DEEP";
+      static const char *const zoom_key[3] = {"ZOOM", "PASS", "WIDE"};   // what the key does next
+      dt_set_keys("BACK", "FREQ", zoom_key[U.dup_zoom % 3], "NEXT");
+    } else {
+      M.s21_head = "MARKER"; M.s21_r0_good = 1;
+      M.s21_l[0] = "LEAST LOSS"; M.s21_l[1] = "DEEPEST";
+      if (ok) {
+        if (U.mk >= n) U.mk = n - 1;
+        M.mk = U.mk;
+        int k = U.mk * (sp - 1) / (n - 1);
+        p = dt_fmt_fixed(bl, getFrequency(k) / 1e6f, 3); dt_cat(p, " MHz"); M.s21_big_l = bl;
+        DT_DB(br, dt_s21_db(k)); M.s21_big_r = br;
+        DT_DB_AT(r0, top); DT_DB_AT(r1, deep);
+        M.s21_r[0] = r0; M.s21_r[1] = r1;
+      }
+      p = dt_cat(nt, "CENTER "); p = dt_fmt_fixed(p, (frequency0 + (frequency1 - frequency0) / 2) / 1e6f, 3);
+      p = dt_cat(p, "  SPAN "); p = dt_fmt_fixed(p, (frequency1 - frequency0) / 1e6f, 1); dt_cat(p, " MHz");
+      M.note = nt;
+      dt_set_keys("BACK", "WIDER", "NARROW", "CENTER");
+    }
+    #undef DT_S21_SAMPLE
+    #undef DT_DB
+    #undef DT_DB_AT
+    break;
+  }
+#endif
   case V_SAVED: {
     static char lbl[DT_SAVED_MAX][20];      // "#65535  GMRS/FRS": 16 and the end
     int n = dt_saved_count();
@@ -967,7 +1105,11 @@ bool dt_ui_draw(uint16_t redraw) {
     dt_sweep_fresh = false;
     dt_analyze(&U.res);
     U.have = true;
+#ifdef DT_HAS_S21
+    if (U.view == V_CHECK || U.view == V_CHART || U.view == V_S21) U.dirty = true;
+#else
     if (U.view == V_CHECK || U.view == V_CHART) U.dirty = true;
+#endif
     // Save the band picked with the arrows once it has stayed for 5 s, so
     // stepping through several bands is one flash write, not one per press
     if (U.band_save && dt_band >= 0 && chVTGetSystemTimeX() - U.band_time >= MS2ST(5000)) {
@@ -1166,18 +1308,24 @@ static int dt_band_only_slot(freq_t lo, freq_t hi) {
 }
 #endif
 
+// The slot the calibration being made is saved in (the THRU step saves into the same one)
+static int dt_cal_slot(void) {
+#ifdef DT_V2
+  return U.cal_range < DT_CAL_PRESETS ? dt_cal_ranges[U.cal_range].slot : DT_CAL_BAND_SLOT;
+#else
+  return U.cal_range < DT_CAL_PRESETS ? dt_cal_ranges[U.cal_range].slot : dt_band_only_slot(cal_frequency0, cal_frequency1);
+#endif
+}
+
 static void dt_cal_advance(void) {
   U.cal_warn = 0;
   U.cal_done |= 1 << U.cal_step;
   if (U.cal_step < 2) { U.cal_step++; U.dirty = true; return; }
-  // All three done: compute and save
+  // All three done (or the THRU after them): compute and save. After a THRU, cal_done()
+  // keeps the PORT 1 terms already worked out and adds only the transmission term (ET).
   cal_done();
-  dt_cal_repair();                           // spikes where the generator changes mode
-#ifdef DT_V2
-  int slot = U.cal_range < DT_CAL_PRESETS ? dt_cal_ranges[U.cal_range].slot : DT_CAL_BAND_SLOT;
-#else
-  int slot = U.cal_range < DT_CAL_PRESETS ? dt_cal_ranges[U.cal_range].slot : dt_band_only_slot(cal_frequency0, cal_frequency1);
-#endif
+  if (!DT_IS_THRU) dt_cal_repair();       // spikes where the generator changes mode
+  int slot = dt_cal_slot();
   current_props._reserved = 0;               // a new calibration is never "imported"
   U.cal_save_bad = caldata_save(slot) != 0 || !caldata_verify(slot);
   if (U.cal_save_bad) DT_LOG("cal save %d did not verify", slot);
@@ -1219,10 +1367,41 @@ static void dt_cal_redo_open(void) {
   U.dirty = true;
 }
 
+#ifdef DT_HAS_S21
+// THRU step: is anything reaching PORT 2? Through a cable, the raw PORT 2 reading is about as
+// strong as PORT 1's reflection tracking (ER); with nothing joined it is leakage, 50 dB or more
+// below. More than half the points 30 dB below ER: no cable. 6, as cal_warn, or 0.
+static uint8_t dt_thru_check(void) {
+  int n = sweep_points, weak = 0;
+  for (int i = 0; i < n; i++) {
+    const float *t = cal_data[CAL_THRU][i], *r = cal_data[ETERM_ER][i];
+    if (t[0] * t[0] + t[1] * t[1] < 0.001f * (r[0] * r[0] + r[1] * r[1])) weak++;
+  }
+  return weak > n / 2 ? 6 : 0;
+}
+
+// From the Calibrated screen: the optional fourth step, PORT 1 joined to PORT 2
+static void dt_thru_begin(void) {
+  U.cal_step = 3; U.cal_done = 7; U.cal_warn = U.cal_busy = 0;
+  dt_go(V_CAL_STEP, 0);
+}
+#endif
+
 static void dt_cal_measure(void) {
   U.cal_busy = 1; U.cal_warn = 0;
   dt_render();                                     // show "measuring" first
   last_button = 0;
+#ifdef DT_HAS_S21
+  if (U.cal_step == 3) {
+    cal_collect(CAL_THRU);                         // turns the calibration off until cal_done()
+    U.cal_busy = 0;
+    U.cal_warn = dt_thru_check();
+    if (U.cal_warn) load_properties(dt_cal_slot());   // put back the saved calibration (and any earlier THRU)
+    else dt_cal_advance();
+    U.dirty = true;
+    return;
+  }
+#endif
   cal_collect(dt_cal_type[U.cal_step]);
   U.cal_busy = 0;
   U.cal_warn = dt_cal_check(U.cal_step);
@@ -1440,6 +1619,9 @@ static int dt_list_len(void) {
   switch (U.view) {
     case V_MENU:      return M_COUNT;
     case V_ADV:       return A_COUNT;
+#ifdef DT_HAS_S21
+    case V_FLT_PICK:  return 2;
+#endif
     case V_MULTI:     return U.multi_n;
     case V_GROUPS:    return DT_GROUPS;
     case V_BANDS:     return dt_groups[U.group].count;
@@ -1507,6 +1689,10 @@ static void dt_cx_use_vf(void) {
 }
 
 static void dt_open_check(void);
+#ifdef DT_HAS_S21
+static void dt_s21_apply(void);
+static void dt_s21_leave(void);
+#endif
 static void dt_back(void) {
   switch (U.view) {
     // Through dt_open_check(): Calibrate (or a band sent there for want of one) leaves another
@@ -1517,10 +1703,12 @@ static void dt_back(void) {
     case V_GROUPS:    dt_go(dt_band >= 0 ? V_CHECK : V_MENU, 0); break;
     case V_BANDS:     dt_go(V_GROUPS, U.group); break;
     case V_CAL_SETUP: dt_go(V_MENU, M_CAL); break;
+    // The THRU step (after the calibration is saved): back to Calibrated, the calibration stands.
     // An abandoned calibration: dt_cal_begin() cleared the one in use, so load the saved one
     // again (as Lite does). Without this the menu said NEEDED and readings were uncalibrated
     // until a band was opened, though the saved calibration was untouched.
     case V_CAL_STEP:
+      if (DT_IS_THRU) { dt_go(V_CAL_DONE, 0); break; }
       if (dt_band >= 0) dt_select_band(dt_band);
       else { int sl = dt_any_cal_slot(); if (sl >= 0) load_properties(sl); }
       dt_go(V_CAL_SETUP, U.cal_range); break;
@@ -1529,7 +1717,18 @@ static void dt_back(void) {
     case V_ABOUT:     dt_go(V_SETTINGS, S_ABOUT); break;
     case V_SAVED:     dt_go(V_MENU, M_SAVED); break;
     case V_TUNE:      dt_go(V_MENU, M_TUNE); break;
+#ifdef DT_HAS_S21
+    case V_KEYPAD:
+      if (U.kp_target == 2) dt_go(V_S21, 0);
+      else if (U.kp_target >= 3) {                 // LOW may have changed: sweep what the screen will say
+        if (U.dup_hi) { dt_s21_apply(); dt_go(V_S21, 0); } else dt_go(V_FLT_PICK, 0);
+      } else dt_go(U.kp_target ? V_CHECK : V_TUNE, 0);
+      break;
+    case V_S21:       dt_s21_leave(); dt_go(V_FLT_PICK, U.s21_dup ? 0 : 1); break;
+    case V_FLT_PICK:  dt_go(V_ADV, A_FILTER); break;
+#else
     case V_KEYPAD:    dt_go(U.kp_target ? V_CHECK : V_TUNE, 0); break;
+#endif
     case V_CHART:                                  // back to the menu it was opened from
       if (U.chart_adv) dt_go(V_ADV, U.chart == DT_CHART_RX ? A_RX : A_SMITH);
       else             dt_go(V_MENU, M_SWR);
@@ -1722,11 +1921,96 @@ static void dt_tune_leave(void) {
   else { int s = dt_any_cal_slot(); if (s >= 0) load_properties(s); }
 }
 
+#ifdef DT_HAS_S21
+//------------------------------------------------------------------------------
+// Filter Chart and duplexer test: S21 in dB through what joins PORT 1 to PORT 2
+//------------------------------------------------------------------------------
+static const freq_t dt_s21_spans[] = {500000, 1000000, 2000000, 5000000, 10000000, 20000000, 50000000, 100000000, 200000000};
+#define DT_S21_SPANS ((int)(sizeof dt_s21_spans / sizeof dt_s21_spans[0]))
+#define DT_S21_SPAN0 6                     // 50 MHz
+// Sweep lo..hi with the calibration that covers it; s21_cal says if there is one with a THRU
+static void dt_s21_range(freq_t lo, freq_t hi) {
+  int s = dt_cal_slot_for(lo, hi);
+  if (s >= 0) load_properties(s); else cal_status &= ~CALSTAT_APPLY;   // a calibration for another range would be wrong
+  U.s21_cal = s < 0 ? 1 : DT_CAL_HAS_THRU(cal_status) ? 0 : 2;
+  set_sweep_points(SWEEP_POINTS_MAX);
+  set_sweep_frequency(ST_START, lo);
+  set_sweep_frequency(ST_STOP, hi);
+  dt_enter();
+  U.have = false; U.mk = DT_CHART_MAX / 2; U.mk_set = 0;
+  U.dirty = true;
+}
+// The duplexer: at least 1 MHz under LOW and over HIGH, laid out so LOW and HIGH each fall on a
+// sweep point (a notch is narrower than a step). ZOOM: 2 MHz around REJECT, then PASS, its
+// frequency on the middle point. The free chart: CENTER and the span.
+static void dt_s21_apply(void) {
+  if (!U.s21_dup) {
+    freq_t h = dt_s21_spans[U.s21_span] / 2, lo = U.s21_c > FREQUENCY_MIN + h ? U.s21_c - h : FREQUENCY_MIN;
+    dt_s21_range(lo, lo + 2 * h);
+    return;
+  }
+  if (U.dup_zoom) {
+    freq_t fz = (U.dup_zoom == 1) == !U.dup_side ? U.dup_hi : U.dup_lo;
+    dt_s21_range(fz - 1000000, fz + 1000000);       // LOW and HIGH are 2 MHz or more
+    return;
+  }
+  uint32_t d = U.dup_hi - U.dup_lo, steps = SWEEP_POINTS_MAX - 1;
+  uint32_t k = (uint32_t)((uint64_t)steps * d / (d + 2000000u)) & ~1u;
+  if (k < 2) k = 2;
+  freq_t st = d / k, a = (steps - k) / 2 * st;
+  freq_t lo = U.dup_lo > a + FREQUENCY_MIN ? U.dup_lo - a : FREQUENCY_MIN;
+  dt_s21_range(lo, lo + steps * st);
+}
+// SLOW, DEEP: more listening at each point, less noise under a notch, a slower sweep. Not
+// saved: put back when it is turned off or the screen is left.
+#ifdef DT_HOST_DEEP
+void dt_host_deep(bool on);                // the host does it its own way (the V2: averaging)
+#endif
+static void dt_s21_deep(bool on) {
+  if (on == U.s21_deep) return;
+#ifdef DT_HOST_DEEP
+  dt_host_deep(on);
+#else
+  if (on) { U.s21_bw = config._bandwidth; if (config._bandwidth < BANDWIDTH_100) config._bandwidth = BANDWIDTH_100; }
+  else config._bandwidth = U.s21_bw;
+#endif
+  U.s21_deep = on;
+  U.have = false; U.dirty = true;
+}
+static void dt_s21_leave(void) {
+  dt_s21_deep(false);
+  if (dt_band >= 0) dt_select_band(dt_band);
+  else { int sl = dt_any_cal_slot(); if (sl >= 0) load_properties(sl); }
+}
+// S21 of sweep point i in dB, -100 for nothing at all
+static float dt_s21_db(int i) {
+  float re = measured[1][i][0], im = measured[1][i][1], p = re * re + im * im;
+  return p > 1e-10f ? 10.0f * log10f(p) : -100.0f;
+}
+static int dt_s21_index(freq_t f) {        // the sweep point nearest f
+  if (frequency1 <= frequency0 || sweep_points < 2) return 0;
+  int i = (int)((float)(f - frequency0) * (sweep_points - 1) / (float)(frequency1 - frequency0) + 0.5f);
+  return i < 0 ? 0 : i >= sweep_points ? sweep_points - 1 : i;
+}
+static void dt_s21_open(bool dup) {
+  U.s21_dup = dup;
+  if (!dup && !U.s21_c) { U.s21_c = dt_band >= 0 ? dt_band_center(dt_band) : 146000000; U.s21_span = DT_S21_SPAN0; }
+  dt_s21_apply();
+  dt_go(V_S21, 0);
+}
+#endif
+
 // Frequency keypad: digits and one decimal point, then kHz or MHz
 static void dt_kp_open(void) {
   U.kp[0] = 0; U.kp_err = NULL; U.kp_target = 0;
   dt_go(V_KEYPAD, 0);
 }
+#ifdef DT_HAS_S21
+static void dt_kp_open_s21(uint8_t target) {       // 2 CENTER, 3 LOW, 4 HIGH
+  U.kp[0] = 0; U.kp_err = NULL; U.kp_target = target;
+  dt_go(V_KEYPAD, 0);
+}
+#endif
 // The same keypad from Antenna Check: the typed frequency becomes the TARGET (issue #68)
 static void dt_kp_open_target(void) {
   U.kp[0] = 0; U.kp_err = NULL; U.kp_target = 1;
@@ -1759,6 +2043,24 @@ static freq_t dt_kp_value(uint32_t unit) {
 
 static void dt_kp_enter(uint32_t unit) {
   freq_t f = dt_kp_value(unit);
+#ifdef DT_HAS_S21
+  if (U.kp_target >= 2) {                          // Filter Chart CENTER, or the duplexer's LOW then HIGH
+    uint8_t t = U.kp_target;
+    if (!U.kp[0]) {                                // nothing typed: keep the one before
+      f = t == 2 ? 0 : t == 3 ? U.dup_lo : U.dup_hi;
+      if (!f) { dt_back(); return; }
+    }
+    const char *err = t == 2 ? (f < DT_KP_MIN ? "Too low: 10 kHz or more" : f > FREQUENCY_MAX ? "Too high for this unit" : NULL)
+                    : f < 2000000 ? "Too low: 2 MHz or more" : f > FREQUENCY_MAX - 1000000 ? "Too high for this unit"
+                    : t == 4 && f <= U.dup_lo ? "HIGH must be above LOW" : NULL;
+    if (err) { U.kp_err = err; U.dirty = true; return; }
+    if (t == 2) { U.s21_c = f; dt_s21_open(false); return; }
+    if (t == 3) { U.dup_lo = f; if (U.dup_hi <= f) U.dup_hi = 0; dt_kp_open_s21(4); return; }
+    U.dup_hi = f; U.dup_side = 0; U.dup_zoom = 0;
+    dt_s21_open(true);
+    return;
+  }
+#endif
   if (U.kp_target) {                               // Antenna Check's TARGET: anywhere in the sweep on screen
     if (!U.kp[0]) { dt_go(V_CHECK, 0); return; }   // nothing typed: back unchanged
     if (f < frequency0 || f > frequency1) { U.kp_err = "Outside this band's sweep"; U.dirty = true; return; }
@@ -1826,7 +2128,19 @@ static void dt_select(void) {
   case V_ADV:
     if (U.sel == A_COAXT) { U.cx_step = 0; U.cx_err = 0; if (!U.cx_lstep) U.cx_lstep = 1; dt_go(V_COAXT, 0); }
     else if (U.sel < A_COAXT) { U.chart_adv = 1; dt_chart_open(DT_CHART_SMITH + U.sel - A_SMITH); }
+#ifdef DT_HAS_S21
+    else if (U.sel == A_FILTER) dt_go(V_FLT_PICK, 0);
+#endif
     break;
+#ifdef DT_HAS_S21
+  case V_FLT_PICK:
+    if (U.sel) dt_s21_open(false); else dt_kp_open_s21(3);
+    break;
+  case V_S21:                                      // jog push: NEXT side, or type the CENTER
+    if (U.s21_dup) { U.dup_side ^= 1; if (U.dup_zoom) dt_s21_apply(); U.dirty = true; }
+    else dt_kp_open_s21(2);
+    break;
+#endif
   case V_MULTI:
     if (U.sel < U.multi_n) dt_open_band(dt_groups[U.multi_group].first + U.sel);
     break;
@@ -1925,6 +2239,15 @@ static void dt_move(int dir) {
     U.dirty = true;
     return;
   }
+#ifdef DT_HAS_S21
+  if (U.view == V_S21) {                           // duplexer: the jog either way is FAST <-> SLOW, DEEP;
+    if (U.s21_dup) { dt_s21_deep(!U.s21_deep); return; }   // free chart: it moves the marker
+    int mk = U.mk + dir;
+    if (mk >= 0 && mk < DT_CHART_MAX) U.mk = mk;
+    U.mk_set = 1; U.dirty = true;
+    return;
+  }
+#endif
   if (U.view == V_CHART) {                         // jog moves the marker
     int mk = U.mk + dir;
     if (mk >= 0 && mk < DT_CHART_MAX) U.mk = mk;
@@ -1981,6 +2304,7 @@ static void dt_key(int k) {
   case V_CAL_STEP:
     if (U.cal_busy) break;
     if (k == 0) dt_back();
+    else if (DT_IS_THRU) dt_cal_measure();          // THRU: MEASURE or MEASURE AGAIN
     else if (U.cal_warn == 5) dt_cal_redo_open();
     else if (U.cal_warn && k == 1) dt_cal_advance();
     else if (U.cal_warn == 4) dt_cal_redo_open();
@@ -1989,7 +2313,12 @@ static void dt_key(int k) {
   case V_CAL_DONE:
     if (k == 0) dt_go(V_MENU, M_CHECK);
     if (k == 1) dt_cal_begin(U.cal_range);
+#ifdef DT_HAS_S21
+    if (k == 2) { if (U.cal_save_bad) dt_open_check(); else dt_thru_begin(); }
+    if (k == 3) dt_open_check();
+#else
     if (k == 2) dt_open_check();
+#endif
     break;
   case V_ABOUT:
     dt_back();
@@ -2015,6 +2344,20 @@ static void dt_key(int k) {
     if (k == 3) dt_tune_move(1);
     if (k == 4) dt_kp_open();
     break;
+#ifdef DT_HAS_S21
+  case V_S21:
+    if (k == 0) dt_back();
+    if (U.s21_dup) {                               // BACK, FREQ, ZOOM / PASS / WIDE, NEXT
+      if (k == 1) dt_kp_open_s21(3);
+      if (k == 2) { U.dup_zoom = (uint8_t)((U.dup_zoom + 1) % 3); dt_s21_apply(); }
+      if (k == 3) dt_select();
+    } else {                                       // BACK, WIDER, NARROW, CENTER
+      if (k == 1 && U.s21_span + 1 < DT_S21_SPANS) { U.s21_span++; dt_s21_apply(); }
+      if (k == 2 && U.s21_span > 0) { U.s21_span--; dt_s21_apply(); }
+      if (k == 3) dt_kp_open_s21(2);
+    }
+    break;
+#endif
   case V_CHART:
     if (k == 0) dt_back();
     if (k == 1) { dt_band_step(-1); U.mk_set = 0; }
@@ -2045,7 +2388,7 @@ static void dt_key(int k) {
     break;
   case V_KEYPAD:
     if (k == 0) dt_back();
-    else if (U.kp_target) {                        // BACK, RESET, kHz, MHz
+    else if (DT_KP_IS_TARGET) {                    // BACK, RESET, kHz, MHz
       if (k == 1) { dt_mode_apply(); dt_go(V_CHECK, 0); }
       if (k == 2) dt_kp_enter(1000);
       if (k == 3) dt_kp_enter(1000000);
@@ -2156,6 +2499,13 @@ static void dt_touch(int lx, int ly) {
     if (y >= DT_CABLE_COAX_Y && y < DT_CABLE_COAX_Y + DT_CHECK_ROW_H) { dt_coax_open(); return; }
   }
   if (U.view == V_KEYPAD) { char c = dt_kp_key_at(x, y); if (c) dt_kp_press(c); }
+#ifdef DT_HAS_S21
+  if (U.view == V_S21 && !U.s21_dup) {             // free chart: tap the chart, marker there
+    dt_build_model();
+    int i = dt_chart_hit(&M, x, y);
+    if (i >= 0) { U.mk = i; U.mk_set = 1; U.dirty = true; }
+  }
+#endif
   if (U.view == V_CHART) {                         // tap the chart: marker there
     dt_build_model();
     int i = dt_chart_hit(&M, x, y);
@@ -2169,6 +2519,9 @@ static void dt_touch(int lx, int ly) {
 #define DT_HOLD_DELAY   MS2ST(400)
 static void dt_jog_hold(int d) {
   if (U.view == V_CABLE && !U.cab_pick) return;    // each saved coax or custom VF step: no repeat. The list and keypad may scroll.
+#ifdef DT_HAS_S21
+  if (U.view == V_S21 && U.s21_dup) return;        // FAST <-> SLOW, DEEP: once a press
+#endif
   systime_t t0 = chVTGetSystemTimeX(), last = t0;
   int n = 0;
   if (U.dirty) dt_render();

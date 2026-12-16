@@ -4,6 +4,34 @@ Versions are `V2-x.y`, each based on a DipStick release (DT-x.yz). DipStick's
 own changes are in
 [its changelog](https://github.com/HamRadioDude/NanoVNA-DipStick/blob/main/CHANGELOG-DT.md).
 
+## Unreleased: duplexer test (BrightmanRandy fork)
+
+DipStick's shared screens from BrightmanRandy/NanoVNA-DipStick (DT-1.17 plus
+the duplexer work, `DT_HAS_S21`). The files in `dt/` are exact copies of that
+fork's `vna_modules/`.
+
+- **THRU calibration step**: after OPEN, SHORT and LOAD, Calibrated offers
+  THRU: one cable from PORT 1 to PORT 2. It is checked (no signal on PORT 2 is
+  refused) and saved with the calibration.
+- **Advanced > Filter Chart**: S21 in dB through a filter or duplexer.
+  - **Duplexer test**: type LOW and HIGH. One sweep with at least 1 MHz either
+    side, laid out so both fall on sweep points. LOW SIDE / HIGH SIDE show
+    PASS, REJECT and DEEPEST; NEXT (or a push) changes side; ZOOM steps 2 MHz
+    around REJECT, then PASS, then back to WIDE.
+  - **Free chart**: CENTER and a span from 0.5 to 200 MHz, with a marker.
+  - No calibration covering the sweep, or one without a THRU, is said instead of
+    a curve.
+- **SLOW, DEEP** on the duplexer screen (the jog either way): four times the
+  samples at each point (`dt_host_deep` in `main2.cpp`), about 6 dB less noise
+  under a notch, a sweep about four times as long. Put back on leaving.
+- Port: `dt_host.h` tells DipStick the V2 marks a THRU with CALSTAT_THRU and
+  keeps raw readings (`DT_CAL_HAS_THRU`, `ETERM_ER`); the Makefile sets
+  `DT_HAS_S21`. The emulator's Advanced screen now lists Filter Chart.
+
+Flash: 176,820 of 176 KB (3.3 KB free); RAM 44,884 of 49,144. Emulator: all of
+`check.py` passes; the duplexer and free chart screens were walked with
+`emu_dt.py`. Not yet run on a real SAA-2N.
+
 ## V2-0.8
 
 Brings the port up to DipStick DT-1.17. The files in `dt/` are again exact

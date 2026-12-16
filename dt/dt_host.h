@@ -69,6 +69,12 @@ enum { ST_START, ST_STOP, ST_CENTER, ST_SPAN, ST_CW };
 #define CALSTAT_ES    (1 << 5)
 #define CALSTAT_ER    (1 << 6)
 #define CALSTAT_APPLY (1 << 8)
+// PORT 2 (DT_HAS_S21): the V2 keeps the raw THRU in CAL_THRU and marks it with CALSTAT_THRU (it has
+// no ET term). DipStick's no-cable check compares it with PORT 1's signal, the raw SHORT here.
+#define CALSTAT_THRU  (1 << 3)
+#define DT_CAL_HAS_THRU(st) (((st) & CALSTAT_THRU) != 0)
+#define ETERM_ER      CAL_SHORT
+#define DT_HOST_DEEP                // SLOW, DEEP: the V2 averages more at each point (main2.cpp)
 
 // Trace types and measure modes: DipStick sets them; the V2 has no classic
 // plot in this build, so they are accepted and ignored.

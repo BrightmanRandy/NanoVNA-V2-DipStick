@@ -1,6 +1,6 @@
 # Screen fingerprints for saa2n (tools/emu/check.py --update)
 about 591bcf6fa93f9d9c
-advanced 72e06a69ece3ff64
+advanced d12ad0bab2250af4
 band_picked 0012bf883b3b0f43
 bands 9394941c4d763ff4
 cal_step1 7d7b62ca78830f5d
